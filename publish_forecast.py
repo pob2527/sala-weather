@@ -277,7 +277,7 @@ def regular_run_published(now):
     anchor = 3 * 3600 + 17 * 60
     slot = (int(now.timestamp()) - anchor) // (6 * 3600) * (6 * 3600) + anchor
     try:
-        with urlopen(f"{PUBLIC_URL}?retry_slot={slot}", timeout=10) as response:
+        with urlopen(f"{PUBLIC_URL}?retry_slot={slot}&checked_at={int(now.timestamp())}", timeout=10) as response:
             published = json.load(response)
         times = published["hourly"]["time"]
         return (
