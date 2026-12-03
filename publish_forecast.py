@@ -18,8 +18,9 @@ LATITUDE, LONGITUDE = 13.7563, 100.5018
 BANGKOK = timezone(timedelta(hours=7))
 FORECAST_URL = (
     f"https://api.open-meteo.com/v1/forecast?latitude={LATITUDE}&longitude={LONGITUDE}"
-    "&hourly=weather_code,temperature_2m,apparent_temperature&daily=sunrise,sunset&forecast_days=3"
-    "&forecast_hours=48&timezone=Asia%2FBangkok&timeformat=unixtime"
+    "&hourly=weather_code,temperature_2m,apparent_temperature,visibility,rain,showers"
+    "&daily=sunrise,sunset&forecast_days=3&forecast_hours=49"
+    "&timezone=Asia%2FBangkok&timeformat=unixtime"
 )
 MET_URL = (
     "https://api.met.no/weatherapi/locationforecast/2.0/complete"
@@ -77,7 +78,30 @@ def forecast_payload(data, now):
         ):
             raise ValueError(f"Missing or invalid {field}")
         published_hourly[field] = temperatures
+    for field, maximum, digits in (("rain_mm", 500, 2), ("visibility_m", 1_000_000, None)):
+        readings = hourly.get(field, ())
+        if len(readings) != len(times):
+            readings = [None] * len(times)
+        published_hourly[field] = [
+            round(value, digits) if type(value) in (int, float) and 0 <= value <= maximum else None
+            for value in readings
+        ]
     return {"hourly": published_hourly, "daily": daily}
+
+
+def open_meteo_forecast(data, now):
+    readings = data["hourly"]
+    hourly = {
+        field: readings[field][:48]
+        for field in ("time", "weather_code", "temperature_2m", "apparent_temperature")
+    }
+    hourly["visibility_m"] = readings.get("visibility", ())[:48]
+    # Each published row starts an hour. Rain and showers are stamped at the hour's end.
+    hourly["rain_mm"] = [
+        rain + showers if type(rain) in (int, float) and type(showers) in (int, float) else None
+        for rain, showers in zip(readings.get("rain", ())[1:49], readings.get("showers", ())[1:49])
+    ]
+    return forecast_payload({"hourly": hourly, "daily": data["daily"]}, now)
 
 
 def solar_schedule(now):
@@ -119,7 +143,8 @@ def met_weather_code(symbol):
 
 def met_forecast(data, now):
     start = int(now.timestamp()) // 3600 * 3600
-    hourly = {"time": [], "weather_code": [], "temperature_2m": [], "apparent_temperature": []}
+    hourly = {"time": [], "weather_code": [], "temperature_2m": [],
+              "apparent_temperature": [], "rain_mm": []}
     for row in data["properties"]["timeseries"]:
         stamp = int(datetime.fromisoformat(row["time"]).timestamp())
         if stamp < start:
@@ -135,6 +160,7 @@ def met_forecast(data, now):
         hourly["weather_code"].append(met_weather_code(conditions))
         hourly["temperature_2m"].append(readings["air_temperature"])
         hourly["apparent_temperature"].append(readings["apparent_air_temperature"])
+        hourly["rain_mm"].append(values["next_1_hours"].get("details", {}).get("precipitation_amount"))
     return {"hourly": hourly, "daily": solar_schedule(now)}
 
 
@@ -186,6 +212,13 @@ def download_met_forecast():
     return data
 
 
+def dwd_measurement(fields, name, index):
+    try:
+        return float(fields[name][index])
+    except (KeyError, IndexError, ValueError):
+        return None
+
+
 def dwd_forecast(archive, now):
     kml = {"kml": "http://www.opengis.net/kml/2.2",
            "dwd": "https://opendata.dwd.de/weather/lib/pointforecast_dwd_extension_V1_0.xsd"}
@@ -208,11 +241,12 @@ def dwd_forecast(archive, now):
     fields = {
         node.attrib[name_attribute]: node.findtext("dwd:value", namespaces=kml).split()
         for node in station.findall(".//dwd:Forecast", kml)
-        if node.attrib[name_attribute] in ("TTT", "Td", "FF", "N", "RR1c")
+        if node.attrib[name_attribute] in ("TTT", "Td", "FF", "N", "RR1c", "RRL1c", "VV", "ww")
     }
     start = times.index(int(now.timestamp()) // 3600 * 3600)
     end = min(start + 48, len(times) - 1, len(fields["RR1c"]) - 1)
-    hourly = {"time": times[start:end], "weather_code": [], "temperature_2m": [], "apparent_temperature": []}
+    hourly = {"time": times[start:end], "weather_code": [], "temperature_2m": [],
+              "apparent_temperature": [], "rain_mm": [], "visibility_m": []}
     for i in range(start, end):
         temperature = float(fields["TTT"][i]) - 273.15
         dewpoint = float(fields["Td"][i]) - 273.15
@@ -227,7 +261,15 @@ def dwd_forecast(archive, now):
         vapour_pressure = 6.105 * exp(17.27 * dewpoint / (237.7 + dewpoint))
         hourly["temperature_2m"].append(round(temperature, 1))
         hourly["apparent_temperature"].append(round(temperature + 0.33 * vapour_pressure - 0.70 * wind - 4, 1))
-        hourly["weather_code"].append(61 if rain >= 0.1 else 2 if cloud >= 50 else 0)
+        liquid = dwd_measurement(fields, "RRL1c", i + 1)
+        hourly["rain_mm"].append(rain if liquid is None else liquid)
+        hourly["visibility_m"].append(dwd_measurement(fields, "VV", i))
+        weather = dwd_measurement(fields, "ww", i)
+        if weather is not None and 40 <= weather < 50:
+            code = 48 if weather in (48, 49) else 45
+        else:
+            code = 61 if rain >= 0.1 else 2 if cloud >= 50 else 0
+        hourly["weather_code"].append(code)
     return {"hourly": hourly, "daily": solar_schedule(now)}
 
 
@@ -243,7 +285,7 @@ def download_forecast(now):
     for attempt in (1, 2):
         try:
             with urlopen(FORECAST_URL, timeout=20) as response:
-                return forecast_payload(json.load(response), now), "Open-Meteo", OPEN_METEO_CREDIT
+                return open_meteo_forecast(json.load(response), now), "Open-Meteo", OPEN_METEO_CREDIT
         except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
             print(f"Open-Meteo attempt {attempt} failed: {error}", flush=True)
             reason = error.reason if isinstance(error, URLError) else error
