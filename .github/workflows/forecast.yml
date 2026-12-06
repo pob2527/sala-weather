@@ -1,15 +1,11 @@
 name: Sala Live Bangkok Forecast
-run-name: ${{ github.event_name == 'schedule' && github.event.schedule != '17 3,9,15,21 * * *' && 'Check Bangkok forecast after the regular run' || 'Refresh Sala live Bangkok forecast' }}
+run-name: ${{ github.event_name == 'schedule' && 'Check current Sala forecast window' || 'Refresh Sala live Bangkok forecast' }}
 on:
   workflow_dispatch:
   schedule:
-    # 04:17, 10:17, 16:17, and 22:17 Bangkok time (UTC+7).
-    - cron: '17 3,9,15,21 * * *'
-    # Check 25 minutes, 55 minutes, and three hours after each regular slot.
-    # Publish only when the current slot has no valid published forecast.
-    - cron: '42 3,9,15,21 * * *'
-    - cron: '12 4,10,16,22 * * *'
-    - cron: '17 0,6,12,18 * * *'
+    # Publish windows start at 04:17, 10:17, 16:17, and 22:17 Bangkok time.
+    # Any check can fill an unpublished window if GitHub delays or drops an earlier run.
+    - cron: '17,37,57 * * * *'
 
 permissions: {}
 
@@ -29,18 +25,31 @@ jobs:
       artifact_name: ${{ format('github-pages-{0}', github.run_attempt) }}
     steps:
       - uses: actions/checkout@v6
+      - name: Check the published forecast window
+        id: freshness
+        if: github.event_name == 'schedule'
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          from datetime import datetime
+          from publish_forecast import BANGKOK, regular_run_published
+
+          current = regular_run_published(datetime.now(BANGKOK))
+          print("current=" + str(current).lower())
+          PY
       - uses: actions/configure-pages@v6
+        if: steps.freshness.outputs.current != 'true'
       - uses: actions/cache/restore@v5
+        if: steps.freshness.outputs.current != 'true'
         with:
           path: .forecast-cache
           key: sala-met-forecast-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: sala-met-forecast-
       - run: python3 publish_forecast.py
+        if: steps.freshness.outputs.current != 'true'
         env:
           SALA_ENABLE_MET_NORWAY: 'true'
-          SALA_RETRY_RUN: ${{ github.event_name == 'schedule' && github.event.schedule != '17 3,9,15,21 * * *' }}
       - uses: actions/cache/save@v5
-        if: always() && hashFiles('.forecast-cache/met-norway.json') != ''
+        if: always() && steps.freshness.outputs.current != 'true' && hashFiles('.forecast-cache/met-norway.json') != ''
         with:
           path: .forecast-cache
           key: sala-met-forecast-${{ github.run_id }}-${{ github.run_attempt }}
