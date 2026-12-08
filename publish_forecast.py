@@ -34,13 +34,13 @@ DWD_URL = (
 PUBLIC_URL = "https://pob2527.github.io/sala-weather/weather.json"
 OPEN_METEO_CREDIT = '<a href="https://open-meteo.com/">Open-Meteo</a>'
 MET_CREDIT = (
-    '<a href="https://www.met.no/en">MET Norway</a> · '
-    '<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a> · '
+    '<a href="https://www.met.no/en">MET Norway</a> Â· '
+    '<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a> Â· '
     'Weather categories adapted for Sala. '
     '<a href="https://gml.noaa.gov/grad/solcalc/solareqns.PDF">Sun times calculated locally</a>.'
 )
 DWD_CREDIT = (
-    '<a href="https://opendata.dwd.de/weather/local_forecasts/mos/">Deutscher Wetterdienst (DWD)</a> · '
+    '<a href="https://opendata.dwd.de/weather/local_forecasts/mos/">Deutscher Wetterdienst (DWD)</a> Â· '
     'Bangkok station 48455. Weather, feels-like and sunrise/sunset adapted for Sala.'
 )
 
@@ -315,8 +315,8 @@ def download_forecast(now):
 
 
 def regular_run_published(now):
-    # Retry slots follow the regular runs at 03:17, 09:17, 15:17, and 21:17 UTC.
-    anchor = 3 * 3600 + 17 * 60
+    # Regular publish windows open at 03, 09, 15 and 21 UTC.
+    anchor = 3 * 3600
     slot = (int(now.timestamp()) - anchor) // (6 * 3600) * (6 * 3600) + anchor
     try:
         with urlopen(f"{PUBLIC_URL}?retry_slot={slot}&checked_at={int(now.timestamp())}", timeout=10) as response:
@@ -345,7 +345,7 @@ def main():
     )
     (output / "index.html").write_text(
         '<!doctype html><meta charset="utf-8"><title>Sala weather</title>'
-        '<a href="weather.json">Bangkok forecast JSON</a> · '
+        '<a href="weather.json">Bangkok forecast JSON</a> Â· '
         f'Weather data by {credit}',
         encoding="utf-8",
     )

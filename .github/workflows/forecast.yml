@@ -2,10 +2,15 @@ name: Sala Live Bangkok Forecast
 run-name: ${{ github.event_name == 'schedule' && 'Check current Sala forecast window' || 'Refresh Sala live Bangkok forecast' }}
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/forecast.yml'
+      - 'publish_forecast.py'
   schedule:
-    # Publish windows start at 04:17, 10:17, 16:17, and 22:17 Bangkok time.
-    # Any check can fill an unpublished window if GitHub delays or drops an earlier run.
-    - cron: '17,37,57 * * * *'
+    # UTC. Bangkok is UTC+7 year-round.
+    - cron: '0 3,9,15,21 * * *'  # Bangkok 04:00, 10:00, 16:00, 22:00
+    - cron: '0 0,6,12,18 * * *'  # Bangkok 07:00, 13:00, 19:00, 01:00
 
 permissions: {}
 
