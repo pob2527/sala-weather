@@ -1,7 +1,12 @@
 name: Sala Live Bangkok Forecast
-run-name: ${{ github.event_name != 'workflow_dispatch' && 'Check current Sala forecast window' || 'Refresh Sala live Bangkok forecast' }}
+run-name: ${{ (github.event_name != 'workflow_dispatch' || inputs.only_if_missing) && 'Check current Sala forecast window' || 'Refresh Sala live Bangkok forecast' }}
 on:
   workflow_dispatch:
+    inputs:
+      only_if_missing:
+        description: Skip if the current Bangkok forecast window is already published
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths:
@@ -33,7 +38,7 @@ jobs:
       - uses: actions/checkout@v6
       - name: Check the published forecast window
         id: freshness
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name != 'workflow_dispatch' || inputs.only_if_missing
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           from datetime import datetime
