@@ -27,6 +27,7 @@ MET_URL = (
     f"?lat={LATITUDE}&lon={LONGITUDE}"
 )
 MET_CACHE = Path(".forecast-cache/met-norway.json")
+RETRY_FILE = Path(".forecast-cache/retry-times.json")
 DWD_URL = (
     "https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_L/"
     "single_stations/48455/kml/MOSMIX_L_LATEST_48455.kmz"
@@ -273,8 +274,38 @@ def dwd_forecast(archive, now):
     return {"hourly": hourly, "daily": solar_schedule(now)}
 
 
+def retry_times():
+    return json.loads(RETRY_FILE.read_text(encoding="utf-8")) if RETRY_FILE.exists() else {}
+
+
+def set_retry_time(key, stamp):
+    times = retry_times()
+    times[key] = max(times.get(key, 0), stamp)
+    RETRY_FILE.parent.mkdir(exist_ok=True)
+    RETRY_FILE.write_text(json.dumps(times), encoding="utf-8")
+
+
+def open_provider(url, provider):
+    now = datetime.now(timezone.utc).timestamp()
+    if now < retry_times().get(provider, 0):
+        raise ValueError(f"{provider} is in its retry interval")
+    try:
+        return urlopen(url, timeout=20)
+    except HTTPError as error:
+        delay = error.headers.get("Retry-After", "").strip()
+        if error.code == 429 or error.code == 503 and delay:
+            eligible = now + 3 * 3600
+            if delay:
+                try:
+                    eligible = now + int(delay) if delay.isdecimal() else parsedate_to_datetime(delay).timestamp()
+                except (ValueError, TypeError, OverflowError):
+                    pass
+            set_retry_time(provider, max(now + 60, eligible))
+        raise
+
+
 def download_dwd_forecast(now):
-    with urlopen(DWD_URL, timeout=20) as response:
+    with open_provider(DWD_URL, "DWD") as response:
         archive = response.read(256_001)
     if len(archive) > 256_000:
         raise ValueError("DWD Bangkok station archive is too large")
@@ -284,7 +315,7 @@ def download_dwd_forecast(now):
 def download_forecast(now):
     for attempt in (1, 2):
         try:
-            with urlopen(FORECAST_URL, timeout=20) as response:
+            with open_provider(FORECAST_URL, "Open-Meteo") as response:
                 return open_meteo_forecast(json.load(response), now), "Open-Meteo", OPEN_METEO_CREDIT
         except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
             print(f"Open-Meteo attempt {attempt} failed: {error}", flush=True)
@@ -293,7 +324,7 @@ def download_forecast(now):
                 isinstance(reason, (TimeoutError, ConnectionError, HTTPException))
                 or isinstance(error, HTTPError) and error.code in (500, 502, 503, 504)
             )
-            if attempt == 1 and retryable:
+            if attempt == 1 and retryable and not (isinstance(error, HTTPError) and error.headers.get("Retry-After")):
                 print("Retrying Open-Meteo in 60 seconds.", flush=True)
                 sleep(60)
                 continue
@@ -315,9 +346,7 @@ def download_forecast(now):
 
 
 def published_in_window(published, now):
-    # Regular publish windows open at 03, 09, 15 and 21 UTC.
-    anchor = 3 * 3600
-    slot = (int(now.timestamp()) - anchor) // (6 * 3600) * (6 * 3600) + anchor
+    slot = int(now.timestamp()) // 3600 * 3600
     stamp = published["published_at"]
     if type(stamp) is not int or not slot <= stamp <= now.timestamp():
         return False
@@ -342,7 +371,15 @@ def main():
     if os.environ.get("SALA_RETRY_RUN") == "true" and regular_run_published(now):
         print("The last scheduled slot already has a valid published forecast.", flush=True)
         return
-    payload, source, credit = download_forecast(now)
+    if now.timestamp() < retry_times().get("publisher", 0):
+        print("All sources failed in a previous run. Waiting for the three-hour retry window.", flush=True)
+        return
+    try:
+        payload, source, credit = download_forecast(now)
+    except RuntimeError:
+        # Retry in the third hourly window after the failure, even if the clock minute varies.
+        set_retry_time("publisher", (int(now.timestamp()) // 3600 + 3) * 3600)
+        raise
     payload["source"] = source
     payload["published_at"] = int(now.timestamp())
     output = Path("public")

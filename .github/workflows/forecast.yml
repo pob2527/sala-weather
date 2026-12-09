@@ -31,6 +31,7 @@ jobs:
       artifact_name: ${{ format('github-pages-{0}', github.run_attempt) }}
       forecast_hash: ${{ steps.fingerprint.outputs.sha256 }}
       monthly_check: ${{ steps.month.outputs.due }}
+      already_current: ${{ steps.freshness.outputs.current }}
     steps:
       - uses: actions/checkout@v6
       - name: Check whether this Bangkok month has a live verification
@@ -59,12 +60,18 @@ jobs:
           path: .forecast-cache
           key: sala-met-forecast-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: sala-met-forecast-
+      - name: Identify the restored provider state
+        id: cache_before
+        if: steps.freshness.outputs.current != 'true'
+        env:
+          STATE: ${{ hashFiles('.forecast-cache/*.json') }}
+        run: echo "state=$STATE" >> "$GITHUB_OUTPUT"
       - run: python3 publish_forecast.py
         if: steps.freshness.outputs.current != 'true'
         env:
           SALA_ENABLE_MET_NORWAY: 'true'
       - uses: actions/cache/save@v5
-        if: always() && steps.freshness.outputs.current != 'true' && hashFiles('.forecast-cache/met-norway.json') != ''
+        if: always() && steps.cache_before.outcome == 'success' && hashFiles('.forecast-cache/*.json') != '' && hashFiles('.forecast-cache/*.json') != steps.cache_before.outputs.state
         with:
           path: .forecast-cache
           key: sala-met-forecast-${{ github.run_id }}-${{ github.run_attempt }}
@@ -139,7 +146,7 @@ jobs:
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' && needs.prepare.result == 'success' &&
       needs.prepare.outputs.monthly_check == 'true' &&
-      (needs.deploy.result == 'success' || needs.deploy.result == 'skipped')
+      (needs.deploy.result == 'success' || needs.prepare.outputs.already_current == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:

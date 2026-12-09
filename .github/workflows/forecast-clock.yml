@@ -8,8 +8,7 @@ on:
         default: false
   schedule:
     # Re-start the clock automatically if its handoff ever fails.
-    # 01, 04, 07, 10, 13, 16, 19 and 22 in Bangkok (UTC+7).
-    - cron: '8 */3 * * *'
+    - cron: '8 * * * *'
 
 permissions: {}
 concurrency:
@@ -27,13 +26,13 @@ jobs:
       minutes: ${{ steps.plan.outputs.minutes }}
       earliest: ${{ steps.plan.outputs.earliest }}
     steps:
-      - name: Select the timer for the next three-hour boundary
+      - name: Select the timer for the next hourly boundary
         id: plan
         env:
           PRIME: ${{ inputs.prime == true }}
         run: |
           now=$(date +%s)
-          remaining=$((10800 - now % 10800))
+          remaining=$((3600 - now % 3600))
           minutes=$(( (remaining + 1799) / 1800 * 30 ))
           if [[ "$PRIME" == "true" ]]; then minutes=1; fi
           echo "minutes=$minutes" >> "$GITHUB_OUTPUT"
