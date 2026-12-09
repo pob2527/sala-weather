@@ -12,6 +12,7 @@ on:
     paths:
       - '.github/workflows/forecast.yml'
       - 'publish_forecast.py'
+      - 'test_publish_forecast.py'
 
 permissions: {}
 
@@ -34,6 +35,9 @@ jobs:
       already_current: ${{ steps.freshness.outputs.current }}
     steps:
       - uses: actions/checkout@v6
+      - name: Test provider recovery before releasing publisher changes
+        if: github.event_name == 'push'
+        run: python3 -m unittest -v test_publish_forecast
       - name: Check whether this Bangkok month has a live verification
         id: month
         run: |

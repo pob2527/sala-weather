@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
+from zlib import error as ZlibError
 
 LATITUDE, LONGITUDE = 13.7563, 100.5018
 BANGKOK = timezone(timedelta(hours=7))
@@ -165,9 +166,33 @@ def met_forecast(data, now):
     return {"hourly": hourly, "daily": solar_schedule(now)}
 
 
+def read_cache(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        return None
+
+
+def write_cache(path, data):
+    path.parent.mkdir(exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data), encoding="utf-8")
+    temporary.replace(path)
+
+
+def valid_timestamp(value):
+    return type(value) in (int, float) and 0 <= value <= 253402300799
+
+
 def download_met_forecast():
-    cached = json.loads(MET_CACHE.read_text(encoding="utf-8")) if MET_CACHE.exists() else {}
+    cached = read_cache(MET_CACHE)
     requested_at = datetime.now(timezone.utc).timestamp()
+    if cached is None or not valid_timestamp(cached.get("retry_at", 0)):
+        write_cache(MET_CACHE, {"retry_at": requested_at + 3 * 3600})
+        raise ValueError("Repaired the MET Norway cache. Waiting one request interval.")
     if requested_at < cached.get("retry_at", 0):
         if "data" in cached:
             print("Using the cached MET Norway response.", flush=True)
@@ -175,9 +200,8 @@ def download_met_forecast():
         raise ValueError("MET Norway request interval has not elapsed")
     # Keep the request interval across scheduled runs even when the network call fails.
     retry_at = requested_at + 3 * 3600
-    MET_CACHE.parent.mkdir(exist_ok=True)
     cached["retry_at"] = retry_at
-    MET_CACHE.write_text(json.dumps(cached), encoding="utf-8")
+    write_cache(MET_CACHE, cached)
     headers = {
         "User-Agent": "SalaWeather/1.0 (+https://github.com/pob2527/sala-weather)",
         "Accept-Encoding": "gzip",
@@ -198,18 +222,18 @@ def download_met_forecast():
                 delay = error.headers["Retry-After"]
                 eligible = requested_at + int(delay) if delay.isdecimal() else parsedate_to_datetime(delay).timestamp()
                 cached["retry_at"] = max(retry_at, eligible)
-                MET_CACHE.write_text(json.dumps(cached), encoding="utf-8")
+                write_cache(MET_CACHE, cached)
             raise
         data = cached["data"]
         response_headers = error.headers
     expires = response_headers.get("Expires")
     if expires:
         retry_at = max(retry_at, parsedate_to_datetime(expires).timestamp())
-    MET_CACHE.write_text(json.dumps({
+    write_cache(MET_CACHE, {
         "data": data,
         "last_modified": response_headers.get("Last-Modified", cached.get("last_modified")),
         "retry_at": retry_at,
-    }), encoding="utf-8")
+    })
     return data
 
 
@@ -275,14 +299,25 @@ def dwd_forecast(archive, now):
 
 
 def retry_times():
-    return json.loads(RETRY_FILE.read_text(encoding="utf-8")) if RETRY_FILE.exists() else {}
+    times = read_cache(RETRY_FILE)
+    keys = ("Open-Meteo", "DWD", "publisher")
+    if times is not None and all(valid_timestamp(times.get(key, 0)) for key in keys):
+        return times
+    # If a provider's deadline was lost, wait one full retry interval.
+    fallback = datetime.now(timezone.utc).timestamp() + 3 * 3600
+    repaired = {}
+    for key in keys:
+        value = times.get(key, 0) if times is not None else None
+        repaired[key] = value if valid_timestamp(value) else fallback
+    write_cache(RETRY_FILE, repaired)
+    print("Repaired invalid forecast retry state.", flush=True)
+    return repaired
 
 
 def set_retry_time(key, stamp):
     times = retry_times()
     times[key] = max(times.get(key, 0), stamp)
-    RETRY_FILE.parent.mkdir(exist_ok=True)
-    RETRY_FILE.write_text(json.dumps(times), encoding="utf-8")
+    write_cache(RETRY_FILE, times)
 
 
 def open_provider(url, provider):
@@ -335,7 +370,8 @@ def download_forecast(now):
     try:
         data = met_forecast(download_met_forecast(), now)
         return forecast_payload(data, now), "MET Norway", MET_CREDIT
-    except (OSError, HTTPException, ValueError, KeyError, TypeError, EOFError) as error:
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, EOFError, AttributeError,
+            IndexError, OverflowError, ZlibError) as error:
         print(f"MET Norway unavailable: {error}", flush=True)
     print("Trying DWD Bangkok station 48455.", flush=True)
     try:

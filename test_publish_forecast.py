@@ -1,0 +1,131 @@
+import json
+import os
+import tempfile
+import unittest
+from contextlib import ExitStack, chdir
+from datetime import datetime, timedelta
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from zipfile import ZipFile
+
+import publish_forecast as p
+
+
+class ProviderRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        stack = self.enterContext(ExitStack())
+        stack.enter_context(chdir(stack.enter_context(tempfile.TemporaryDirectory())))
+        stack.enter_context(patch.dict(os.environ, SALA_ENABLE_MET_NORWAY="true", SALA_RETRY_RUN="false"))
+        self.now = datetime(2026, 12, 10, 23, 8, tzinfo=p.BANGKOK)
+        clock = stack.enter_context(patch.object(p, "datetime", wraps=datetime))
+        clock.now.side_effect = lambda tz: self.now.astimezone(tz)
+        self.http = stack.enter_context(patch.object(p, "urlopen"))
+        self.output = Path("public/weather.json")
+
+    def times(self):
+        start = self.now.replace(minute=0)
+        return [start + timedelta(hours=i) for i in range(49)]
+
+    def primary(self):
+        raw = {"hourly": {"time": [int(t.timestamp()) for t in self.times()],
+                          "weather_code": [2]*49, "temperature_2m": [28.2]*49,
+                          "apparent_temperature": [31.1]*49, "visibility": [12000]*49,
+                          "rain": [0.1]*49, "showers": [0.0]*49}, "daily": p.solar_schedule(self.now)}
+        return BytesIO(json.dumps(raw).encode())
+
+    def met(self, symbol):
+        rows = [{"time": t.isoformat(), "data": {
+            "instant": {"details": {"air_temperature": 28.2, "apparent_air_temperature": 31.1}},
+            "next_1_hours": {"summary": {"symbol_code": symbol}, "details": {"precipitation_amount": 0.1}},
+        }} for t in self.times()]
+        response = BytesIO(json.dumps({"properties": {"timeseries": rows}}).encode())
+        response.headers = {}
+        return response
+
+    def dwd(self):
+        steps = "".join(f"<d:TimeStep>{t.isoformat()}</d:TimeStep>" for t in self.times())
+        fields = {"TTT": 301, "Td": 296, "FF": 1, "N": 50, "RR1c": 0.2, "VV": 12000}
+        series = "".join(f'<d:Forecast d:elementName="{key}"><d:value>{(" "+str(value))*49}</d:value></d:Forecast>'
+                         for key, value in fields.items())
+        xml = (f'<kml xmlns="http://www.opengis.net/kml/2.2" '
+               f'xmlns:d="https://opendata.dwd.de/weather/lib/pointforecast_dwd_extension_V1_0.xsd">'
+               f'<d:IssueTime>{self.now.isoformat()}</d:IssueTime><d:ForecastTimeSteps>{steps}</d:ForecastTimeSteps>'
+               f'<Placemark><name>48455</name>{series}</Placemark></kml>')
+        result = BytesIO()
+        with ZipFile(result, "w") as package:
+            package.writestr("test_48455.kml", xml)
+        result.seek(0)
+        return result
+
+    def limited(self, url, seconds):
+        return HTTPError(url, 429, "Limited", {"Retry-After": str(seconds)}, None)
+
+    def test_primary_limit_uses_met_and_reuses_its_cache(self):
+        self.http.side_effect = [self.limited(p.FORECAST_URL, 7200), self.met("lightrain")]
+        p.main()
+        self.assertEqual(json.loads(self.output.read_text())["source"], "MET Norway")
+        self.now += timedelta(hours=1)
+        p.main()
+        self.assertEqual(self.http.call_count, 2)
+        self.assertEqual(len(json.loads(self.output.read_text())["hourly"]["time"]), 48)
+
+    def test_malformed_met_falls_through_to_dwd(self):
+        self.http.side_effect = [self.limited(p.FORECAST_URL, 7200), self.met(None), self.dwd()]
+        p.main()
+        feed = json.loads(self.output.read_text())
+        self.assertEqual(feed["source"], "Deutscher Wetterdienst (DWD)")
+        self.assertTrue(p.published_in_window(feed, self.now))
+
+    def test_primary_and_secondary_resume_in_priority_order_after_limits(self):
+        self.http.side_effect = [self.limited(p.FORECAST_URL, 21600),
+                                 self.limited(p.MET_URL, 10800), self.dwd()]
+        p.main()
+        self.assertEqual(json.loads(self.output.read_text())["source"], "Deutscher Wetterdienst (DWD)")
+        self.now += timedelta(hours=3)
+        self.http.side_effect = [self.met("cloudy")]
+        p.main()
+        self.assertEqual(json.loads(self.output.read_text())["source"], "MET Norway")
+        self.now += timedelta(hours=3)
+        self.http.side_effect = [self.primary()]
+        p.main()
+        self.assertEqual(json.loads(self.output.read_text())["source"], "Open-Meteo")
+
+    def test_three_limits_preserve_the_feed_and_primary_recovers(self):
+        self.http.side_effect = [self.primary()]
+        p.main()
+        previous = self.output.read_bytes()
+        self.now += timedelta(hours=1)
+        self.http.side_effect = [self.limited(url, delay) for url, delay in (
+            (p.FORECAST_URL, 10800), (p.MET_URL, 21600), (p.DWD_URL, 21600))]
+        with self.assertRaisesRegex(RuntimeError, "All three"):
+            p.main()
+        failure_time = self.now.timestamp()
+        self.assertEqual(p.retry_times()["DWD"], failure_time + 21600)
+        self.assertEqual(json.loads(p.MET_CACHE.read_text())["retry_at"], failure_time + 21600)
+        for _ in range(2):
+            self.now += timedelta(hours=1)
+            p.main()
+        self.assertEqual(self.http.call_count, 4)
+        self.assertEqual(self.output.read_bytes(), previous)
+        self.now += timedelta(hours=1)
+        self.http.side_effect = [self.primary()]
+        p.main()
+        feed = json.loads(self.output.read_text())
+        self.assertEqual(feed["source"], "Open-Meteo")
+        self.assertTrue(p.published_in_window(feed, self.now))
+
+    def test_broken_retry_cache_repairs_once_then_recovers(self):
+        p.RETRY_FILE.parent.mkdir()
+        p.RETRY_FILE.write_text("{")
+        p.main()
+        self.http.assert_not_called()
+        self.now += timedelta(hours=3)
+        self.http.side_effect = [self.primary()]
+        p.main()
+        self.assertTrue(p.published_in_window(json.loads(self.output.read_text()), self.now))
+
+
+if __name__ == "__main__":
+    unittest.main()
