@@ -314,20 +314,25 @@ def download_forecast(now):
         raise RuntimeError("All three Bangkok forecast sources failed") from error
 
 
-def regular_run_published(now):
+def published_in_window(published, now):
     # Regular publish windows open at 03, 09, 15 and 21 UTC.
     anchor = 3 * 3600
     slot = (int(now.timestamp()) - anchor) // (6 * 3600) * (6 * 3600) + anchor
+    stamp = published["published_at"]
+    if type(stamp) is not int or not slot <= stamp <= now.timestamp():
+        return False
+    validated = forecast_payload(published, datetime.fromtimestamp(stamp, BANGKOK))
+    return all(published["hourly"].get(key) == values for key, values in validated["hourly"].items())
+
+
+def read_published(now):
+    with urlopen(f"{PUBLIC_URL}?checked_at={int(now.timestamp())}", timeout=10) as response:
+        return json.load(response)
+
+
+def regular_run_published(now):
     try:
-        with urlopen(f"{PUBLIC_URL}?retry_slot={slot}&checked_at={int(now.timestamp())}", timeout=10) as response:
-            published = json.load(response)
-        times = published["hourly"]["time"]
-        return (
-            slot <= published["published_at"] <= now.timestamp()
-            and len(times) == 48
-            and times[0] == published["published_at"] // 3600 * 3600
-            and all(stamp == times[0] + i * 3600 for i, stamp in enumerate(times))
-        )
+        return published_in_window(read_published(now), now)
     except (OSError, HTTPException, ValueError, KeyError, TypeError, IndexError):
         return False
 

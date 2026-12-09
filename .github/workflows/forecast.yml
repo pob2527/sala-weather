@@ -29,8 +29,17 @@ jobs:
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact_id }}
       artifact_name: ${{ format('github-pages-{0}', github.run_attempt) }}
+      forecast_hash: ${{ steps.fingerprint.outputs.sha256 }}
+      monthly_check: ${{ steps.month.outputs.due }}
     steps:
       - uses: actions/checkout@v6
+      - name: Check whether this Bangkok month has a live verification
+        id: month
+        run: |
+          month=$(TZ=Asia/Bangkok date +%Y-%m)
+          if [[ ! -f forecast-verification.json ]] || ! jq -e --arg month "$month" '.month == $month' forecast-verification.json >/dev/null; then
+            echo "due=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Check the published forecast window
         id: freshness
         if: github.event_name != 'workflow_dispatch' || inputs.only_if_missing
@@ -59,6 +68,10 @@ jobs:
         with:
           path: .forecast-cache
           key: sala-met-forecast-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Fingerprint the forecast before uploading it
+        id: fingerprint
+        if: hashFiles('public/weather.json') != ''
+        run: echo "sha256=$(sha256sum public/weather.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-pages-artifact@v5
         id: upload
         if: hashFiles('public/weather.json') != ''
@@ -70,8 +83,8 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.artifact_id != ''
     runs-on: ubuntu-24.04
-    # Allow time for artifact discovery and the Pages action's 10-minute timeout.
-    timeout-minutes: 12
+    # Allow for artifact discovery, the Pages action and the public readback.
+    timeout-minutes: 14
     permissions:
       actions: read
       pages: write
@@ -104,3 +117,59 @@ jobs:
         id: deployment
         with:
           artifact_name: ${{ needs.prepare.outputs.artifact_name }}
+      - name: Verify the exact forecast served by GitHub Pages
+        env:
+          EXPECTED: ${{ needs.prepare.outputs.forecast_hash }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          for delay in 0 5 15 30; do
+            sleep "$delay"
+            url="${PAGE_URL%/}/weather.json?verify=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$delay"
+            if curl --fail --silent --show-error --location --max-time 10 "$url" -o "$RUNNER_TEMP/weather.json" &&
+               echo "$EXPECTED  $RUNNER_TEMP/weather.json" | sha256sum --check --status; then
+              echo "GitHub Pages served the verified 48-hour forecast."
+              exit 0
+            fi
+          done
+          echo "::error::The public weather.json did not match this deployment."
+          exit 1
+
+  monthly-verification:
+    needs: [prepare, deploy]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && needs.prepare.result == 'success' &&
+      needs.prepare.outputs.monthly_check == 'true' &&
+      (needs.deploy.result == 'success' || needs.deploy.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - name: Record the first verified live forecast of the month
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from datetime import datetime
+          from pathlib import Path
+          from publish_forecast import BANGKOK, published_in_window, read_published
+
+          now = datetime.now(BANGKOK)
+          month = now.strftime("%Y-%m")
+          path = Path("forecast-verification.json")
+          if path.exists() and json.loads(path.read_text()).get("month") == month:
+              raise SystemExit(0)
+          feed = read_published(now)
+          if not published_in_window(feed, now):
+              raise SystemExit("The public feed has no valid forecast for this window")
+          receipt = {"month": month, "published_at": feed["published_at"], "source": feed["source"],
+                     "hours": len(feed["hourly"]["time"]), "verification_run": os.environ["GITHUB_RUN_ID"]}
+          path.write_text(json.dumps(receipt, indent=2) + "\n")
+          PY
+          git add -- forecast-verification.json
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Record monthly live forecast verification"
+          git push origin HEAD:main
