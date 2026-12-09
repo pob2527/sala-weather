@@ -8,11 +8,10 @@ on:
       - '.github/workflows/forecast.yml'
       - 'publish_forecast.py'
   schedule:
-    # UTC. Bangkok is UTC+7 year-round.
-    - cron: '0,7 3,9,15,21 * * *'  # Bangkok 04, 10, 16, 22 at :00 and :07
-    - cron: '0,7 0,6,12,18 * * *'  # Three-hour backup windows at :00 and :07
-    # GitHub may delay or drop top-of-hour triggers. The :07 triggers
-    # fill a missing window and skip it if Pages already serves that window.
+    # UTC. Bangkok is UTC+7 year-round. Avoid GitHub's top-of-hour load.
+    # The :17 trigger fills the same window if the :07 run missed it.
+    - cron: '7,17 3,9,15,21 * * *'  # Bangkok 04, 10, 16, 22
+    - cron: '7,17 0,6,12,18 * * *'  # Three-hour backup windows
 
 permissions: {}
 
