@@ -49,13 +49,13 @@ def forecast_payload(data, now):
     hourly = data["hourly"]
     times = hourly["time"]
     codes = hourly["weather_code"]
-    if not 24 <= len(times) <= 48 or len(codes) != len(times):
-        raise ValueError("Expected 24 to 48 hourly forecast entries")
+    if len(times) != 48 or len(codes) != 48:
+        raise ValueError("Expected 48 hourly forecast entries")
     if any(type(t) is not int or t != times[0] + i * 3600 for i, t in enumerate(times)):
         raise ValueError("Forecast hours are not consecutive")
     current_hour = int(now.timestamp()) // 3600 * 3600
-    if times[0] > current_hour or times[-1] < current_hour + 23 * 3600:
-        raise ValueError("Forecast does not cover the current hour and the next 23 hours")
+    if times[0] != current_hour:
+        raise ValueError("Forecast must start at the current Bangkok hour")
     if any(type(code) is not int or code not in (0, 1, 2, 3, 45, 48)
            and not 51 <= code <= 99 for code in codes):
         raise ValueError("Invalid weather code")
@@ -324,7 +324,9 @@ def regular_run_published(now):
         times = published["hourly"]["time"]
         return (
             slot <= published["published_at"] <= now.timestamp()
-            and times[0] <= now.timestamp() < times[-1] + 3600
+            and len(times) == 48
+            and times[0] == published["published_at"] // 3600 * 3600
+            and all(stamp == times[0] + i * 3600 for i, stamp in enumerate(times))
         )
     except (OSError, HTTPException, ValueError, KeyError, TypeError, IndexError):
         return False

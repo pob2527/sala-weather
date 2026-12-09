@@ -1,0 +1,71 @@
+name: Bangkok forecast clock
+on:
+  workflow_dispatch:
+    inputs:
+      prime:
+        description: Start the clock with a one-minute timer verification
+        type: boolean
+        default: false
+  schedule:
+    # Re-start the clock automatically if its handoff ever fails.
+    # 01, 04, 07, 10, 13, 16, 19 and 22 in Bangkok (UTC+7).
+    - cron: '8 */3 * * *'
+
+permissions: {}
+concurrency:
+  group: bangkok-forecast-clock
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    outputs:
+      minutes: ${{ steps.plan.outputs.minutes }}
+      earliest: ${{ steps.plan.outputs.earliest }}
+    steps:
+      - name: Select the timer for the next three-hour boundary
+        id: plan
+        env:
+          PRIME: ${{ inputs.prime == true }}
+        run: |
+          now=$(date +%s)
+          remaining=$((10800 - now % 10800))
+          minutes=$(( (remaining + 1799) / 1800 * 30 ))
+          if [[ "$PRIME" == "true" ]]; then minutes=1; fi
+          echo "minutes=$minutes" >> "$GITHUB_OUTPUT"
+          echo "earliest=$((now + minutes * 60))" >> "$GITHUB_OUTPUT"
+      - name: Check the current Bangkok forecast window
+        if: inputs.prime != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run forecast.yml --repo "$GITHUB_REPOSITORY" --ref main -f only_if_missing=true
+
+  next:
+    needs: check
+    if: ${{ !cancelled() && needs.check.outputs.minutes != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    environment:
+      name: forecast-wait-${{ needs.check.outputs.minutes }}m
+      deployment: false
+    steps:
+      - name: Start the next check after GitHub releases the timer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EARLIEST: ${{ needs.check.outputs.earliest }}
+        run: |
+          if (( $(date +%s) < EARLIEST )); then
+            echo "::error::The GitHub environment released before its configured wait elapsed."
+            exit 1
+          fi
+          for delay in 0 5 20; do
+            sleep "$delay"
+            if gh workflow run forecast-clock.yml --repo "$GITHUB_REPOSITORY" --ref main; then exit 0; fi
+          done
+          exit 1
