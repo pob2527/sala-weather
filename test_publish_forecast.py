@@ -49,6 +49,25 @@ class ProviderRecoveryTest(unittest.TestCase):
         self.now += timedelta(hours=37)
         self.assertTrue(p.publication_reason(previous, candidate()).startswith("Coverage extended"))
 
+    def test_scheduler_writes_an_artifact_only_for_changed_data(self):
+        self.http.side_effect = [self.primary()]
+        p.main()
+        prior = Path("previous-weather.json")
+        self.output.replace(prior)
+        self.now += timedelta(hours=1)
+        with patch.dict(os.environ, SALA_PREVIOUS_FEED=str(prior)):
+            self.http.side_effect = [self.primary()]
+            p.main()
+            self.assertFalse(self.output.exists())
+            revised = json.load(self.primary())
+            revised["hourly"]["temperature_2m"][0] += 1
+            self.http.side_effect = [BytesIO(json.dumps(revised).encode())]
+            p.main()
+        publication = json.loads(self.output.read_text())
+        self.assertEqual(publication["publication_reason"], "Forecast changed: hourly")
+        self.assertEqual(publication["published_at"], int(self.now.timestamp()))
+        self.assertTrue(p.published_in_window(publication, self.now))
+
     def met(self, symbol):
         rows = [{"time": t.isoformat(), "data": {
             "instant": {"details": {"air_temperature": 28.2, "apparent_air_temperature": 31.1}},
