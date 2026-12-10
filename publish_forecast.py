@@ -88,7 +88,7 @@ def forecast_payload(data, now):
             round(value, digits) if type(value) in (int, float) and 0 <= value <= maximum else None
             for value in readings
         ]
-    return {"hourly": published_hourly, "daily": daily}
+    return {"hourly": published_hourly, "daily": daily, "source_issued_at": data.get("source_issued_at")}
 
 
 def open_meteo_forecast(data, now):
@@ -163,7 +163,14 @@ def met_forecast(data, now):
         hourly["temperature_2m"].append(readings["air_temperature"])
         hourly["apparent_temperature"].append(readings["apparent_air_temperature"])
         hourly["rain_mm"].append(values["next_1_hours"].get("details", {}).get("precipitation_amount"))
-    return {"hourly": hourly, "daily": solar_schedule(now)}
+    issued = None
+    try:
+        updated = datetime.fromisoformat(data["properties"]["meta"]["updated_at"])
+        if updated.tzinfo is not None and updated <= now:
+            issued = int(updated.timestamp())
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return {"hourly": hourly, "daily": solar_schedule(now), "source_issued_at": issued}
 
 
 def read_cache(path):
@@ -295,7 +302,7 @@ def dwd_forecast(archive, now):
         else:
             code = 61 if rain >= 0.1 else 2 if cloud >= 50 else 0
         hourly["weather_code"].append(code)
-    return {"hourly": hourly, "daily": solar_schedule(now)}
+    return {"hourly": hourly, "daily": solar_schedule(now), "source_issued_at": int(issue.timestamp())}
 
 
 def retry_times():
