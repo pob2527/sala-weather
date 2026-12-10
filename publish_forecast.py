@@ -402,6 +402,34 @@ def read_published(now):
         return json.load(response)
 
 
+def publication_reason(previous, candidate):
+    """Compare matching forecast hours and solar dates, ignoring the moving window edges."""
+    if not previous:
+        return "First publication"
+    try:
+        stamp = datetime.fromtimestamp(previous["published_at"], BANGKOK)
+        normalized = forecast_payload(previous, stamp)
+        if normalized["hourly"] != previous["hourly"]:
+            return "Repair incomplete live feed"
+        if previous.get("source") != candidate["source"]:
+            return "Forecast provider changed"
+        if previous.get("source_issued_at") != candidate.get("source_issued_at"):
+            return "Provider issue time changed"
+        for section in ("hourly", "daily"):
+            old, new = previous[section], candidate[section]
+            indices = {stamp: i for i, stamp in enumerate(old["time"])}
+            for j, stamp in enumerate(new["time"]):
+                i = indices.get(stamp)
+                if i is not None and any(old[key][i] != values[j] for key, values in new.items() if key != "time"):
+                    return "Forecast changed: " + section
+        hours_left = (previous["hourly"]["time"][-1] - candidate["hourly"]["time"][0]) // 3600 + 1
+        if hours_left < 12 or candidate["daily"]["time"][0] - previous["daily"]["time"][0] > 86400:
+            return "Coverage extended: forecasts agreed on overlapping times"
+    except (KeyError, ValueError, TypeError, IndexError, OverflowError, OSError):
+        return "Repair invalid live feed"
+    return ""
+
+
 def regular_run_published(now):
     try:
         return published_in_window(read_published(now), now)
@@ -425,6 +453,17 @@ def main():
         raise
     payload["source"] = source
     payload["published_at"] = int(now.timestamp())
+    if "SALA_PREVIOUS_FEED" in os.environ:
+        previous = json.loads(Path(os.environ["SALA_PREVIOUS_FEED"]).read_text())
+        reason = publication_reason(previous, payload)
+        message = reason or "Unchanged forecast: kept the existing Pages publication"
+        print(message, flush=True)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                print(message, file=summary)
+        if not reason:
+            return
+        payload["publication_reason"] = reason
     output = Path("public")
     output.mkdir(exist_ok=True)
     (output / "weather.json").write_text(

@@ -47,13 +47,30 @@ jobs:
           fi
       - name: Check the published forecast window
         id: freshness
-        if: github.event_name != 'workflow_dispatch' || inputs.only_if_missing
+        env:
+          SKIP_CURRENT: ${{ github.event_name != 'workflow_dispatch' || inputs.only_if_missing }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
           from datetime import datetime
-          from publish_forecast import BANGKOK, regular_run_published
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from publish_forecast import BANGKOK, published_in_window, read_published
 
-          current = regular_run_published(datetime.now(BANGKOK))
+          now = datetime.now(BANGKOK)
+          try:
+              previous = read_published(now)
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              previous = None
+          except ValueError:
+              previous = None
+          Path("previous-weather.json").write_text(json.dumps(previous))
+          try:
+              current = bool(previous) and os.environ["SKIP_CURRENT"] == "true" and published_in_window(previous, now)
+          except (KeyError, ValueError, TypeError, IndexError):
+              current = False
           print("current=" + str(current).lower())
           PY
       - uses: actions/configure-pages@v6
@@ -74,6 +91,7 @@ jobs:
         if: steps.freshness.outputs.current != 'true'
         env:
           SALA_ENABLE_MET_NORWAY: 'true'
+          SALA_PREVIOUS_FEED: previous-weather.json
       - uses: actions/cache/save@v5
         if: always() && steps.cache_before.outcome == 'success' && hashFiles('.forecast-cache/*.json') != '' && hashFiles('.forecast-cache/*.json') != steps.cache_before.outputs.state
         with:

@@ -35,6 +35,20 @@ class ProviderRecoveryTest(unittest.TestCase):
                           "rain": [0.1]*49, "showers": [0.0]*49}, "daily": p.solar_schedule(self.now)}
         return BytesIO(json.dumps(raw).encode())
 
+    def test_publish_decision_across_midnight(self):
+        def candidate():
+            data = p.open_meteo_forecast(json.load(self.primary()), self.now)
+            return dict(data, source="Open-Meteo", published_at=int(self.now.timestamp()))
+        previous = candidate()
+        self.now += timedelta(hours=1)
+        new = candidate()
+        self.assertEqual(p.publication_reason(previous, new), "")
+        new["hourly"]["rain_mm"][5] += 0.1
+        self.assertEqual(p.publication_reason(previous, new), "Forecast changed: hourly")
+        self.assertEqual(p.publication_reason(previous, dict(new, source="MET Norway")), "Forecast provider changed")
+        self.now += timedelta(hours=37)
+        self.assertTrue(p.publication_reason(previous, candidate()).startswith("Coverage extended"))
+
     def met(self, symbol):
         rows = [{"time": t.isoformat(), "data": {
             "instant": {"details": {"air_temperature": 28.2, "apparent_air_temperature": 31.1}},

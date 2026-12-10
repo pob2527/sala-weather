@@ -1,6 +1,8 @@
 # sala-weather
 Bangkok weather and solar schedule feed for Sala
 
+The hourly check compares weather values for matching hours and solar times for matching dates. The run summary explains each decision. A changed source or provider issue time also triggers publication. If the predictions agree, the existing file stays live until fewer than 12 hours remain or the world needs a newer solar calendar. Such a publication is labeled “Coverage extended” in the summary and in the feed's `publication_reason`.
+
 The [live feed](https://pob2527.github.io/sala-weather/weather.json) covers 48 consecutive hours starting with the hour of publication. The publisher tries Open-Meteo, MET Norway and then DWD. MET Norway can supply a fog condition but does not supply visibility in metres.
 
 The clock requests a new Bangkok forecast each hour. An already published, valid forecast for that hour suppresses duplicate downloads. One successful Open-Meteo request covers the entire feed for all instances, for about 24 requests per day. If all three sources fail, Pages keeps serving the previous forecast and the publisher tries again in the third hourly window after the failure. Provider-specific backoff can last longer.
