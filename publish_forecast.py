@@ -358,7 +358,11 @@ def download_forecast(now):
     for attempt in (1, 2):
         try:
             with open_provider(FORECAST_URL, "Open-Meteo") as response:
-                return open_meteo_forecast(json.load(response), now), "Open-Meteo", OPEN_METEO_CREDIT
+                data = json.load(response)
+                fetched_at = int(datetime.now(BANGKOK).timestamp())
+                forecast = open_meteo_forecast(data, now)
+                forecast["source_fetched_at"] = fetched_at
+                return forecast, "Open-Meteo", OPEN_METEO_CREDIT
         except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
             print(f"Open-Meteo attempt {attempt} failed: {error}", flush=True)
             reason = error.reason if isinstance(error, URLError) else error
@@ -415,6 +419,8 @@ def publication_reason(previous, candidate):
             return "Forecast provider changed"
         if previous.get("source_issued_at") != candidate.get("source_issued_at"):
             return "Provider issue time changed"
+        if candidate.get("source_fetched_at") and not previous.get("source_fetched_at"):
+            return "Added provider retrieval time"
         for section in ("hourly", "daily"):
             old, new = previous[section], candidate[section]
             indices = {stamp: i for i, stamp in enumerate(old["time"])}
