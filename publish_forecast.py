@@ -34,6 +34,7 @@ DWD_URL = (
     "single_stations/48455/kml/MOSMIX_L_LATEST_48455.kmz"
 )
 PUBLIC_URL = "https://pob2527.github.io/sala-weather/weather.json"
+COVERAGE_EXTENDED = "Coverage extended: forecasts agreed on overlapping times"
 OPEN_METEO_CREDIT = '<a href="https://open-meteo.com/">Open-Meteo</a>'
 MET_CREDIT = (
     '<a href="https://www.met.no/en">MET Norway</a> Â· '
@@ -429,8 +430,10 @@ def publication_reason(previous, candidate):
                 if i is not None and any(old[key][i] != values[j] for key, values in new.items() if key != "time"):
                     return "Forecast changed: " + section
         hours_left = (previous["hourly"]["time"][-1] - candidate["hourly"]["time"][0]) // 3600 + 1
+        if hours_left <= 0:
+            return "Previous forecast expired"
         if hours_left < 12 or candidate["daily"]["time"][0] - previous["daily"]["time"][0] > 86400:
-            return "Coverage extended: forecasts agreed on overlapping times"
+            return COVERAGE_EXTENDED
     except (KeyError, ValueError, TypeError, IndexError, OverflowError, OSError):
         return "Repair invalid live feed"
     return ""
@@ -469,6 +472,8 @@ def main():
                 print(message, file=summary)
         if not reason:
             return
+        if reason == COVERAGE_EXTENDED and "source_fetched_at" in payload:
+            payload["source_fetched_at"] = previous["source_fetched_at"]
         payload["publication_reason"] = reason
     output = Path("public")
     output.mkdir(exist_ok=True)

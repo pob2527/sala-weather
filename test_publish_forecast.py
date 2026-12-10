@@ -66,7 +66,23 @@ class ProviderRecoveryTest(unittest.TestCase):
         publication = json.loads(self.output.read_text())
         self.assertEqual(publication["publication_reason"], "Forecast changed: hourly")
         self.assertEqual(publication["published_at"], int(self.now.timestamp()))
+        self.assertEqual(publication["source_fetched_at"], int(self.now.timestamp()))
         self.assertTrue(p.published_in_window(publication, self.now))
+
+    def test_coverage_only_publication_retains_first_retrieval_time(self):
+        self.http.side_effect = [self.primary()]
+        p.main()
+        prior = Path("previous-weather.json")
+        self.output.replace(prior)
+        first_receipt = int(self.now.timestamp())
+        self.now += timedelta(hours=37)
+        with patch.dict(os.environ, SALA_PREVIOUS_FEED=str(prior)):
+            self.http.side_effect = [self.primary()]
+            p.main()
+        refreshed = json.loads(self.output.read_text())
+        self.assertEqual(refreshed["publication_reason"], p.COVERAGE_EXTENDED)
+        self.assertEqual(refreshed["source_fetched_at"], first_receipt)
+        self.assertGreater(refreshed["published_at"], first_receipt)
 
     def met(self, symbol):
         rows = [{"time": t.isoformat(), "data": {
