@@ -54,18 +54,10 @@ jobs:
           import json, os
           from datetime import datetime
           from pathlib import Path
-          from urllib.error import HTTPError
-          from publish_forecast import BANGKOK, published_in_window, read_published
+          from publish_forecast import BANGKOK, published_in_window, read_previous
 
           now = datetime.now(BANGKOK)
-          try:
-              previous = read_published(now)
-          except HTTPError as error:
-              if error.code != 404:
-                  raise
-              previous = None
-          except ValueError:
-              previous = None
+          previous = read_previous(now)
           Path("previous-weather.json").write_text(json.dumps(previous))
           try:
               current = bool(previous) and os.environ["SKIP_CURRENT"] == "true" and published_in_window(previous, now)

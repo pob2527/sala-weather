@@ -37,13 +37,13 @@ PUBLIC_URL = "https://pob2527.github.io/sala-weather/weather.json"
 COVERAGE_EXTENDED = "Coverage extended: forecasts agreed on overlapping times"
 OPEN_METEO_CREDIT = '<a href="https://open-meteo.com/">Open-Meteo</a>'
 MET_CREDIT = (
-    '<a href="https://www.met.no/en">MET Norway</a> Â· '
-    '<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a> Â· '
+    '<a href="https://www.met.no/en">MET Norway</a> · '
+    '<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a> · '
     'Weather categories adapted for Sala. '
     '<a href="https://gml.noaa.gov/grad/solcalc/solareqns.PDF">Sun times calculated locally</a>.'
 )
 DWD_CREDIT = (
-    '<a href="https://opendata.dwd.de/weather/local_forecasts/mos/">Deutscher Wetterdienst (DWD)</a> Â· '
+    '<a href="https://opendata.dwd.de/weather/local_forecasts/mos/">Deutscher Wetterdienst (DWD)</a> · '
     'Bangkok station 48455. Weather, feels-like and sunrise/sunset adapted for Sala.'
 )
 
@@ -428,10 +428,27 @@ def read_published(now):
                 raise
 
 
+def read_previous(now):
+    """A failed comparison must not prevent a fresh, validated forecast."""
+    try:
+        return read_published(now)
+    except HTTPError as error:
+        if error.code == 404:
+            return None
+        if error.code not in (408, 429, 500, 502, 503, 504):
+            raise
+    except (OSError, HTTPException, ValueError):
+        pass
+    print("::warning::Live feed unavailable. Checking providers without comparison.", flush=True)
+    return {"comparison_unavailable": True}
+
+
 def publication_reason(previous, candidate):
     """Compare matching forecast hours and solar dates, ignoring the moving window edges."""
     if previous is None:
         return "First publication"
+    if previous == {"comparison_unavailable": True}:
+        return "Live feed unavailable for comparison"
     if not isinstance(previous, dict):
         return "Repair invalid live feed"
     try:
@@ -516,7 +533,7 @@ def main():
     )
     (output / "index.html").write_text(
         '<!doctype html><meta charset="utf-8"><title>Sala weather</title>'
-        '<a href="weather.json">Bangkok forecast JSON</a> Â· '
+        '<a href="weather.json">Bangkok forecast JSON</a> · '
         f'Weather data by {credit}',
         encoding="utf-8",
     )

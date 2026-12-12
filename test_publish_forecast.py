@@ -66,6 +66,27 @@ class ProviderRecoveryTest(unittest.TestCase):
             p.read_published(self.now)
         sleep.assert_not_called()
 
+    @patch.object(p, "sleep")
+    def test_pages_outage_still_builds_valid_forecast(self, sleep):
+        self.http.side_effect = [TimeoutError(), TimeoutError(),
+                                 HTTPError(p.PUBLIC_URL, 503, "", {}, None), self.primary()]
+        prior = Path("previous-weather.json")
+        previous = p.read_previous(self.now)
+        prior.write_text(json.dumps(previous))
+        with patch.dict(os.environ, SALA_PREVIOUS_FEED=str(prior)):
+            p.main()
+        feed = json.loads(self.output.read_text())
+        self.assertTrue(p.published_in_window(feed, self.now))
+        self.assertEqual(feed["publication_reason"], "Live feed unavailable for comparison")
+        self.assertEqual(self.http.call_count, 4)
+
+    def test_credit_separators_are_utf8(self):
+        self.http.side_effect = [self.primary()]
+        p.main()
+        credits = Path("public/index.html").read_bytes() + (p.MET_CREDIT + p.DWD_CREDIT).encode()
+        self.assertNotIn(bytes.fromhex("c382c2b7"), credits)
+        self.assertEqual(credits.count(bytes.fromhex("c2b7")), 4)
+
     def test_future_feed_cannot_suppress_current_forecast(self):
         now = self.now
         self.now += timedelta(hours=1)
