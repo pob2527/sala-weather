@@ -80,6 +80,49 @@ class ProviderRecoveryTest(unittest.TestCase):
         self.assertEqual(feed["publication_reason"], "Live feed unavailable for comparison")
         self.assertEqual(self.http.call_count, 4)
 
+    @patch.object(p, "sleep")
+    def test_workflow_output_survives_pages_outage(self, sleep):
+        self.http.side_effect = TimeoutError()
+        with patch.dict(os.environ, SKIP_CURRENT="true", GITHUB_OUTPUT="outputs"):
+            p.check_window()
+        self.assertEqual(Path("outputs").read_text(), "current=false\n")
+        previous = json.loads(Path("previous-weather.json").read_text())
+        self.assertTrue(previous["comparison_unavailable"])
+        self.assertEqual(self.http.call_count, 3)
+
+    def test_workflow_skips_valid_current_feed(self):
+        self.http.side_effect = [self.primary()]
+        p.main()
+        self.http.side_effect = [BytesIO(self.output.read_bytes())]
+        with patch.dict(os.environ, SKIP_CURRENT="true", GITHUB_OUTPUT="outputs"):
+            p.check_window()
+        self.assertEqual(Path("outputs").read_text(), "current=true\n")
+
+    def test_invalid_met_cache_does_not_block_next_retry(self):
+        bad = self.met(None)
+        bad.headers = {"Last-Modified": "Thu, 10 Dec 2026 15:00:00 GMT"}
+        self.http.side_effect = [self.limited(p.FORECAST_URL, 10800), bad,
+                                 self.limited(p.DWD_URL, 10800)]
+        with self.assertRaises(RuntimeError):
+            p.main()
+        self.assertEqual(set(p.read_cache(p.MET_CACHE)), {"retry_at"})
+        self.now += timedelta(hours=2, minutes=59)
+        p.main()
+        self.assertEqual(self.http.call_count, 3)
+        self.now += timedelta(hours=1)
+        self.http.side_effect = [self.limited(p.FORECAST_URL, 10800), self.met("cloudy")]
+        p.main()
+        request = self.http.call_args.args[0]
+        self.assertNotIn("If-modified-since", request.headers)
+        self.assertEqual(json.loads(self.output.read_text())["source"], "MET Norway")
+
+    def test_primary_drops_unknown_daily_fields(self):
+        raw = json.load(self.primary())
+        raw["daily"]["unused"] = [float("nan")]
+        result = p.open_meteo_forecast(raw, self.now)
+        self.assertEqual(set(result["daily"]), {"time", "sunrise", "sunset"})
+        json.dumps(result, allow_nan=False)
+
     def test_credit_separators_are_utf8(self):
         self.http.side_effect = [self.primary()]
         p.main()

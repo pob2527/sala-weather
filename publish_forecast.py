@@ -69,6 +69,8 @@ def forecast_payload(data, now):
     if len(dates) != 3 or len(rises) != 3 or len(sets) != 3:
         raise ValueError("Expected three days of sunrise and sunset data")
     for i, (day, rise, sunset) in enumerate(zip(dates, rises, sets)):
+        if any(type(value) is not int for value in (day, rise, sunset)):
+            raise ValueError("Invalid solar timestamp")
         if day != dates[0] + i * 86400 or not day < rise < sunset < day + 86400:
             raise ValueError("Invalid Bangkok solar schedule")
     if int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()) != dates[0]:
@@ -89,7 +91,8 @@ def forecast_payload(data, now):
             round(value, digits) if type(value) in (int, float) and 0 <= value <= maximum else None
             for value in readings
         ]
-    return {"hourly": published_hourly, "daily": daily, "source_issued_at": data.get("source_issued_at")}
+    solar = {"time": dates, "sunrise": rises, "sunset": sets}
+    return {"hourly": published_hourly, "daily": solar, "source_issued_at": data.get("source_issued_at")}
 
 
 def open_meteo_forecast(data, now):
@@ -224,9 +227,10 @@ def download_met_forecast():
         "User-Agent": "SalaWeather/1.0 (+https://github.com/pob2527/sala-weather)",
         "Accept-Encoding": "gzip",
     }
-    if cached.get("last_modified"):
+    if "data" in cached and cached.get("last_modified"):
         headers["If-Modified-Since"] = cached["last_modified"]
     request = Request(MET_URL, headers=headers)
+    not_modified = False
     try:
         with urlopen(request, timeout=20) as response:
             raw = response.read()
@@ -244,12 +248,13 @@ def download_met_forecast():
             raise
         data = cached["data"]
         response_headers = error.headers
+        not_modified = True
     expires = response_headers.get("Expires")
     if expires:
         retry_at = max(retry_at, parsedate_to_datetime(expires).timestamp())
     write_cache(MET_CACHE, {
         "data": data,
-        "last_modified": response_headers.get("Last-Modified", cached.get("last_modified")),
+        "last_modified": response_headers.get("Last-Modified", cached.get("last_modified") if not_modified else None),
         "retry_at": retry_at,
     })
     return data
@@ -390,8 +395,16 @@ def download_forecast(now):
             break
     print("Trying MET Norway for the Bangkok forecast.", flush=True)
     try:
-        data = met_forecast(download_met_forecast(), now)
-        return forecast_payload(data, now), "MET Norway", MET_CREDIT
+        raw = download_met_forecast()
+        try:
+            forecast = forecast_payload(met_forecast(raw, now), now)
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, OSError):
+            # Keep the request deadline, but never revalidate unusable data with a 304.
+            state = read_cache(MET_CACHE)
+            if state and "retry_at" in state:
+                write_cache(MET_CACHE, {"retry_at": state["retry_at"]})
+            raise
+        return forecast, "MET Norway", MET_CREDIT
     except (OSError, HTTPException, ValueError, KeyError, TypeError, EOFError, AttributeError,
             IndexError, OverflowError, ZlibError) as error:
         print(f"MET Norway unavailable: {error}", flush=True)
@@ -441,6 +454,20 @@ def read_previous(now):
         pass
     print("::warning::Live feed unavailable. Checking providers without comparison.", flush=True)
     return {"comparison_unavailable": True}
+
+
+def check_window():
+    """Only write the boolean step output to GitHub's output file."""
+    now = datetime.now(BANGKOK)
+    previous = read_previous(now)
+    Path("previous-weather.json").write_text(json.dumps(previous), encoding="utf-8")
+    try:
+        current = (os.environ["SKIP_CURRENT"] == "true" and bool(previous)
+                   and published_in_window(previous, now))
+    except (KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError, OSError):
+        current = False
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        print("current=" + str(current).lower(), file=output)
 
 
 def publication_reason(previous, candidate):
@@ -529,7 +556,7 @@ def main():
     output = Path("public")
     output.mkdir(exist_ok=True)
     (output / "weather.json").write_text(
-        json.dumps(payload, separators=(",", ":")), encoding="utf-8"
+        json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf-8"
     )
     (output / "index.html").write_text(
         '<!doctype html><meta charset="utf-8"><title>Sala weather</title>'

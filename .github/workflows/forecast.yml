@@ -50,21 +50,7 @@ jobs:
         env:
           SKIP_CURRENT: ${{ github.event_name != 'workflow_dispatch' || inputs.only_if_missing }}
         run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os
-          from datetime import datetime
-          from pathlib import Path
-          from publish_forecast import BANGKOK, published_in_window, read_previous
-
-          now = datetime.now(BANGKOK)
-          previous = read_previous(now)
-          Path("previous-weather.json").write_text(json.dumps(previous))
-          try:
-              current = bool(previous) and os.environ["SKIP_CURRENT"] == "true" and published_in_window(previous, now)
-          except (KeyError, ValueError, TypeError, IndexError):
-              current = False
-          print("current=" + str(current).lower())
-          PY
+          python3 -c 'from publish_forecast import check_window; check_window()'
       - uses: actions/configure-pages@v6
         if: steps.freshness.outputs.current != 'true'
       - uses: actions/cache/restore@v5
