@@ -35,6 +35,45 @@ class ProviderRecoveryTest(unittest.TestCase):
                           "rain": [0.1]*49, "showers": [0.0]*49}, "daily": p.solar_schedule(self.now)}
         return BytesIO(json.dumps(raw).encode())
 
+    def test_short_primary_does_not_erase_rain(self):
+        raw = json.load(self.primary())
+        raw["hourly"]["rain"].pop()
+        self.http.side_effect = [BytesIO(json.dumps(raw).encode()), self.met("rain")]
+        p.main()
+        feed = json.loads(self.output.read_text())
+        self.assertEqual(feed["source"], "MET Norway")
+        self.assertEqual(feed["hourly"]["rain_mm"], [0.1]*48)
+
+    def test_primary_accepts_zero_rain_but_rejects_missing_series(self):
+        raw = json.load(self.primary())
+        raw["hourly"]["rain"] = [0]*49
+        self.assertEqual(p.open_meteo_forecast(raw, self.now)["hourly"]["rain_mm"], [0]*48)
+        raw["hourly"]["visibility"] = [None]*49
+        with self.assertRaises(ValueError):
+            p.open_meteo_forecast(raw, self.now)
+
+    @patch.object(p, "sleep")
+    def test_pages_recovers_from_timeout_and_bad_gateway(self, sleep):
+        self.http.side_effect = [TimeoutError(), HTTPError(p.PUBLIC_URL, 502, "", {}, None),
+                                 BytesIO(b'{"ok":true}')]
+        self.assertEqual(p.read_published(self.now), {"ok": True})
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5])
+
+    @patch.object(p, "sleep")
+    def test_pages_respects_rate_limit(self, sleep):
+        self.http.side_effect = self.limited(p.PUBLIC_URL, 3600)
+        with self.assertRaises(HTTPError):
+            p.read_published(self.now)
+        sleep.assert_not_called()
+
+    def test_future_feed_cannot_suppress_current_forecast(self):
+        now = self.now
+        self.now += timedelta(hours=1)
+        future = dict(p.open_meteo_forecast(json.load(self.primary()), self.now),
+                      source="Open-Meteo", published_at=int(self.now.timestamp()))
+        current = dict(future, published_at=int(now.timestamp()))
+        self.assertEqual(p.publication_reason(future, current), "Repair future-dated live feed")
+
     def test_publish_decision_across_midnight(self):
         def candidate():
             data = p.open_meteo_forecast(json.load(self.primary()), self.now)
@@ -164,6 +203,19 @@ class ProviderRecoveryTest(unittest.TestCase):
         feed = json.loads(self.output.read_text())
         self.assertEqual(feed["source"], "Open-Meteo")
         self.assertTrue(p.published_in_window(feed, self.now))
+
+    def test_early_third_check_does_not_restart_three_hour_wait(self):
+        self.http.side_effect = [self.limited(url, 10800)
+                                 for url in (p.FORECAST_URL, p.MET_URL, p.DWD_URL)]
+        with self.assertRaises(RuntimeError):
+            p.main()
+        self.now += timedelta(hours=2, minutes=59)
+        p.main()
+        self.assertEqual(self.http.call_count, 3)
+        self.now += timedelta(hours=1, minutes=1)
+        self.http.side_effect = [self.primary()]
+        p.main()
+        self.assertEqual(json.loads(self.output.read_text())["source"], "Open-Meteo")
 
     def test_broken_retry_cache_repairs_once_then_recovers(self):
         p.RETRY_FILE.parent.mkdir()

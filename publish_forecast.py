@@ -94,6 +94,12 @@ def forecast_payload(data, now):
 
 def open_meteo_forecast(data, now):
     readings = data["hourly"]
+    # Require the final accumulation endpoint before accepting the primary feed.
+    times = readings["time"]
+    if (len(times) < 49 or type(times[48]) is not int or times[48] != times[47] + 3600
+            or any(len(readings[field]) < 49 for field in ("rain", "showers"))
+            or len(readings["visibility"]) < 48):
+        raise ValueError("Incomplete Open-Meteo rain or visibility window")
     hourly = {
         field: readings[field][:48]
         for field in ("time", "weather_code", "temperature_2m", "apparent_temperature")
@@ -104,7 +110,11 @@ def open_meteo_forecast(data, now):
         rain + showers if type(rain) in (int, float) and type(showers) in (int, float) else None
         for rain, showers in zip(readings.get("rain", ())[1:49], readings.get("showers", ())[1:49])
     ]
-    return forecast_payload({"hourly": hourly, "daily": data["daily"]}, now)
+    payload = forecast_payload({"hourly": hourly, "daily": data["daily"]}, now)
+    for field in ("rain_mm", "visibility_m"):
+        if not any(value is not None for value in payload["hourly"][field]):
+            raise ValueError(f"Open-Meteo supplied no usable {field}")
+    return payload
 
 
 def solar_schedule(now):
@@ -364,7 +374,7 @@ def download_forecast(now):
                 forecast = open_meteo_forecast(data, now)
                 forecast["source_fetched_at"] = fetched_at
                 return forecast, "Open-Meteo", OPEN_METEO_CREDIT
-        except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
             print(f"Open-Meteo attempt {attempt} failed: {error}", flush=True)
             reason = error.reason if isinstance(error, URLError) else error
             retryable = (
@@ -389,7 +399,7 @@ def download_forecast(now):
     try:
         return download_dwd_forecast(now), "Deutscher Wetterdienst (DWD)", DWD_CREDIT
     except (BadZipFile, ElementTree.ParseError, OSError, HTTPException, ValueError, KeyError,
-            TypeError, AttributeError, IndexError) as error:
+            TypeError, AttributeError, IndexError, OverflowError, EOFError, ZlibError) as error:
         raise RuntimeError("All three Bangkok forecast sources failed") from error
 
 
@@ -403,16 +413,31 @@ def published_in_window(published, now):
 
 
 def read_published(now):
-    with urlopen(f"{PUBLIC_URL}?checked_at={int(now.timestamp())}", timeout=10) as response:
-        return json.load(response)
+    for attempt, delay in enumerate((0, 2, 5)):
+        if delay:
+            sleep(delay)
+        try:
+            url = f"{PUBLIC_URL}?checked_at={int(now.timestamp())}&attempt={attempt}"
+            with urlopen(url, timeout=10) as response:
+                return json.load(response)
+        except (OSError, HTTPException, ValueError) as error:
+            if isinstance(error, HTTPError) and (error.code not in (500, 502, 503, 504)
+                                                 or error.headers.get("Retry-After")):
+                raise
+            if attempt == 2:
+                raise
 
 
 def publication_reason(previous, candidate):
     """Compare matching forecast hours and solar dates, ignoring the moving window edges."""
-    if not previous:
+    if previous is None:
         return "First publication"
+    if not isinstance(previous, dict):
+        return "Repair invalid live feed"
     try:
         stamp = datetime.fromtimestamp(previous["published_at"], BANGKOK)
+        if stamp.timestamp() > candidate["published_at"]:
+            return "Repair future-dated live feed"
         normalized = forecast_payload(previous, stamp)
         if normalized["hourly"] != previous["hourly"]:
             return "Repair incomplete live feed"
@@ -434,7 +459,7 @@ def publication_reason(previous, candidate):
             return "Previous forecast expired"
         if hours_left < 12 or candidate["daily"]["time"][0] - previous["daily"]["time"][0] > 86400:
             return COVERAGE_EXTENDED
-    except (KeyError, ValueError, TypeError, IndexError, OverflowError, OSError):
+    except (KeyError, ValueError, TypeError, IndexError, OverflowError, OSError, AttributeError):
         return "Repair invalid live feed"
     return ""
 
@@ -451,9 +476,18 @@ def main():
     if os.environ.get("SALA_RETRY_RUN") == "true" and regular_run_published(now):
         print("The last scheduled slot already has a valid published forecast.", flush=True)
         return
-    if now.timestamp() < retry_times().get("publisher", 0):
+    times = retry_times()
+    if now.timestamp() < times.get("publisher", 0):
         print("All sources failed in a previous run. Waiting for the three-hour retry window.", flush=True)
         return
+    # The third hourly check can arrive just before exact provider deadlines.
+    # Avoid starting another three-hour wait without a single network attempt.
+    if min(times.get("Open-Meteo", 0), times.get("DWD", 0)) > now.timestamp():
+        met = read_cache(MET_CACHE) or {}
+        deadline = met.get("retry_at", 0)
+        if "data" not in met and valid_timestamp(deadline) and deadline > now.timestamp():
+            print("All providers are cooling down. Check again next hour.", flush=True)
+            return
     try:
         payload, source, credit = download_forecast(now)
     except RuntimeError:
