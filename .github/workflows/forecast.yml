@@ -90,12 +90,14 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.artifact_id != ''
     runs-on: ubuntu-24.04
-    # Allow for artifact discovery, the Pages action and the public readback.
+    # Allow for artifact discovery and the Pages action.
     timeout-minutes: 14
     permissions:
       actions: read
       pages: write
       id-token: write
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -124,29 +126,43 @@ jobs:
         id: deployment
         with:
           artifact_name: ${{ needs.prepare.outputs.artifact_name }}
+
+  verify:
+    needs: [prepare, deploy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
       - name: Verify the exact forecast served by GitHub Pages
         env:
           EXPECTED: ${{ needs.prepare.outputs.forecast_hash }}
-          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          PAGE_URL: ${{ needs.deploy.outputs.page_url }}
         run: |
-          for delay in 0 5 15 30; do
+          # A successful Pages deployment can take time to reach the public edge.
+          for delay in 0 10 20 30 45 60 90; do
             sleep "$delay"
             url="${PAGE_URL%/}/weather.json?verify=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$delay"
-            if curl --fail --silent --show-error --location --max-time 10 "$url" -o "$RUNNER_TEMP/weather.json" &&
-               echo "$EXPECTED  $RUNNER_TEMP/weather.json" | sha256sum --check --status; then
-              echo "GitHub Pages served the verified 48-hour forecast."
-              exit 0
+            file="$RUNNER_TEMP/weather.json"
+            if curl --fail --silent --show-error --location --max-time 10 \
+              --header 'Cache-Control: no-cache' "$url" -o "$file"; then
+              actual=$(sha256sum "$file" | cut -d' ' -f1)
+              if [[ "$actual" == "$EXPECTED" ]]; then
+                echo "GitHub Pages served the verified 48-hour forecast."
+                exit 0
+              fi
+              echo "Readback has a different checksum. Expected $EXPECTED, got $actual."
+            else
+              echo "Could not read the public forecast."
             fi
           done
-          echo "::error::The public weather.json did not match this deployment."
+          echo "::error::Could not verify the deployed forecast on the public Pages URL."
           exit 1
 
   monthly-verification:
-    needs: [prepare, deploy]
+    needs: [prepare, deploy, verify]
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' && needs.prepare.result == 'success' &&
       needs.prepare.outputs.monthly_check == 'true' &&
-      (needs.deploy.result == 'success' || needs.prepare.outputs.already_current == 'true')
+      (needs.verify.result == 'success' || needs.prepare.outputs.already_current == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
